@@ -8,11 +8,10 @@ name = "amiparted"
 path = "src/main.rs"
 
 [dependencies]
-eframe = "0.29"
-egui = "0.29"
+gtk4 = { version = "0.9", features = ["v4_10"] }
+glib = "0.20"
 anyhow = "1"
 byteorder = "1"
-rfd = "0.15"
 thiserror = "1"
 serde = { version = "1", features = ["derive"] }
 

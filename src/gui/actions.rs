@@ -1,73 +1,308 @@
-use std::path::PathBuf;
-use rfd::FileDialog;
+use std::rc::Rc;
+
+use glib::clone;
+use gtk4::prelude::*;
+use gtk4::{ApplicationWindow, gio, glib};
+
 use crate::disk::{image::ImageDisk, physical::{DriveInfo, PhysicalDisk}, DiskAccess};
 use crate::fs::{ofs_ffs::OfsFs, pfs3::Pfs3Fs, FileSystem};
 use crate::rdb::{create_rdb, RdbDisk};
 use crate::rdb::blocks::dos_type_name;
-use super::AmiPartEd;
+use super::{AppState, AppWidgets, StateHandle, dialogs, refresh_ui};
 
-impl AmiPartEd {
-    pub fn action_open_image(&mut self) {
-        let path = FileDialog::new()
-            .add_filter("Disk images", &["hdf", "img", "rdsk", "dsk"])
-            .add_filter("All files", &["*"])
-            .pick_file();
-        let Some(path) = path else { return };
-        self.load_image(&path, true);
+// ── Window actions registered on ApplicationWindow ────────────────────────────
+
+pub fn connect_window_actions(
+    window: &ApplicationWindow,
+    state: &StateHandle,
+    widgets: &AppWidgets,
+) {
+    macro_rules! action {
+        ($name:expr, $enabled:expr, $body:expr) => {{
+            let a = gio::SimpleAction::new($name, None);
+            a.set_enabled($enabled);
+            a.connect_activate($body);
+            window.add_action(&a);
+        }};
     }
 
-    pub fn action_new_image(&mut self) {
-        let path = FileDialog::new()
-            .add_filter("Disk images", &["hdf", "img"])
-            .save_file();
-        let Some(path) = path else { return };
+    action!("open-image", true, clone!(@strong state, @strong widgets => move |_, _| {
+        action_open_image(Rc::clone(&state), widgets.clone());
+    }));
 
-        // 100 MB default: 203 cyl × 16 heads × 63 spt ≈ 100 MB
-        match ImageDisk::create(&path, 203 * 16 * 63) {
-            Ok(img) => {
-                let rdb = create_rdb(203, 16, 63, 0);
-                let mut disk: Box<dyn DiskAccess> = Box::new(img);
-                if let Err(e) = rdb.write(disk.as_mut()) {
-                    self.set_error(e);
-                    return;
+    action!("new-image", true, clone!(@strong state, @strong widgets => move |_, _| {
+        action_new_image(Rc::clone(&state), widgets.clone());
+    }));
+
+    action!("new-partition", false, clone!(@strong state, @strong widgets => move |_, _| {
+        dialogs::show_new_partition(&widgets.window, &state, &widgets);
+    }));
+
+    action!("resize-partition", false, clone!(@strong state, @strong widgets => move |_, _| {
+        let high = {
+            let s = state.borrow();
+            s.active_partition
+                .and_then(|i| s.rdb.as_ref().map(|r| r.partitions[i].high_cyl.to_string()))
+                .unwrap_or_default()
+        };
+        state.borrow_mut().resize_high_cyl = high;
+        dialogs::show_resize_partition(&widgets.window, &state, &widgets);
+    }));
+
+    action!("delete-partition", false, clone!(@strong state, @strong widgets => move |_, _| {
+        state.borrow_mut().action_delete_partition();
+        if let Some(err) = state.borrow_mut().take_error() {
+            dialogs::show_error(&widgets.window, &err);
+        }
+        refresh_ui(&state.borrow(), &widgets);
+    }));
+
+    action!("import-file", false, clone!(@strong state, @strong widgets => move |_, _| {
+        action_import_file(Rc::clone(&state), widgets.clone());
+    }));
+
+    action!("export-file", false, clone!(@strong state, @strong widgets => move |_, _| {
+        action_export_file(Rc::clone(&state), widgets.clone());
+    }));
+
+    action!("new-directory", false, clone!(@strong state, @strong widgets => move |_, _| {
+        let w = widgets.clone();
+        let s = Rc::clone(&state);
+        dialogs::show_input_dialog(
+            &widgets.window,
+            "New Directory",
+            "Directory name:",
+            move |name| {
+                if name.is_empty() { return; }
+                s.borrow_mut().action_new_directory(&name);
+                if let Some(err) = s.borrow_mut().take_error() {
+                    dialogs::show_error(&w.window, &err);
                 }
-                self.disk = Some(disk);
-                self.rdb = Some(rdb);
-                self.active_partition = None;
-                self.fs = None;
-                self.dir_stack.clear();
-                self.dir_entries.clear();
-                self.set_status(format!("Created {}", path.display()));
-            }
-            Err(e) => self.set_error(e),
+                refresh_ui(&s.borrow(), &w);
+            },
+        );
+    }));
+
+    action!("delete-entry", false, clone!(@strong state, @strong widgets => move |_, _| {
+        state.borrow_mut().action_delete_entry();
+        if let Some(err) = state.borrow_mut().take_error() {
+            dialogs::show_error(&widgets.window, &err);
         }
+        refresh_ui(&state.borrow(), &widgets);
+    }));
+}
+
+// ── File dialog helpers (async, run on the GLib main loop) ───────────────────
+
+pub fn action_open_image(state: StateHandle, widgets: AppWidgets) {
+    let filter = gtk4::FileFilter::new();
+    filter.add_pattern("*.hdf");
+    filter.add_pattern("*.img");
+    filter.add_pattern("*.rdsk");
+    filter.add_pattern("*.dsk");
+    filter.set_name(Some("Disk images"));
+
+    let all = gtk4::FileFilter::new();
+    all.add_pattern("*");
+    all.set_name(Some("All files"));
+
+    let filters = gio::ListStore::new::<gtk4::FileFilter>();
+    filters.append(&filter);
+    filters.append(&all);
+
+    let dialog = gtk4::FileDialog::builder()
+        .title("Open disk image")
+        .filters(&filters)
+        .build();
+
+    glib::spawn_future_local(clone!(@strong state, @strong widgets => async move {
+        match dialog.open_future(Some(&widgets.window)).await {
+            Ok(file) => {
+                if let Some(path) = file.path() {
+                    state.borrow_mut().load_image(&path, true);
+                    if let Some(err) = state.borrow_mut().take_error() {
+                        dialogs::show_error(&widgets.window, &err);
+                    }
+                    refresh_ui(&state.borrow(), &widgets);
+                }
+            }
+            Err(e) if !is_dismissed(&e) => {
+                dialogs::show_error(&widgets.window, &e.to_string());
+            }
+            _ => {}
+        }
+    }));
+}
+
+pub fn action_new_image(state: StateHandle, widgets: AppWidgets) {
+    let filter = gtk4::FileFilter::new();
+    filter.add_pattern("*.hdf");
+    filter.add_pattern("*.img");
+    filter.set_name(Some("Disk images"));
+
+    let filters = gio::ListStore::new::<gtk4::FileFilter>();
+    filters.append(&filter);
+
+    let dialog = gtk4::FileDialog::builder()
+        .title("Create new disk image")
+        .filters(&filters)
+        .initial_name("new_disk.hdf")
+        .build();
+
+    glib::spawn_future_local(clone!(@strong state, @strong widgets => async move {
+        match dialog.save_future(Some(&widgets.window)).await {
+            Ok(file) => {
+                if let Some(path) = file.path() {
+                    // 100 MB default: 203 cyl × 16 heads × 63 spt ≈ 100 MB
+                    match ImageDisk::create(&path, 203 * 16 * 63) {
+                        Ok(img) => {
+                            let rdb = create_rdb(203, 16, 63, 0);
+                            let mut disk: Box<dyn DiskAccess> = Box::new(img);
+                            if let Err(e) = rdb.write(disk.as_mut()) {
+                                dialogs::show_error(&widgets.window, &e.to_string());
+                                return;
+                            }
+                            let label = format!("Created {}", path.display());
+                            {
+                                let mut s = state.borrow_mut();
+                                s.disk = Some(disk);
+                                s.rdb = Some(rdb);
+                                s.active_partition = None;
+                                s.fs = None;
+                                s.dir_stack.clear();
+                                s.dir_entries.clear();
+                                s.set_status(label);
+                            }
+                            refresh_ui(&state.borrow(), &widgets);
+                        }
+                        Err(e) => dialogs::show_error(&widgets.window, &e.to_string()),
+                    }
+                }
+            }
+            Err(e) if !is_dismissed(&e) => {
+                dialogs::show_error(&widgets.window, &e.to_string());
+            }
+            _ => {}
+        }
+    }));
+}
+
+pub fn action_import_file(state: StateHandle, widgets: AppWidgets) {
+    let dialog = gtk4::FileDialog::builder()
+        .title("Import file")
+        .build();
+
+    glib::spawn_future_local(clone!(@strong state, @strong widgets => async move {
+        match dialog.open_future(Some(&widgets.window)).await {
+            Ok(file) => {
+                if let Some(path) = file.path() {
+                    let data = match std::fs::read(&path) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            dialogs::show_error(&widgets.window, &e.to_string());
+                            return;
+                        }
+                    };
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("file")
+                        .to_string();
+                    let dir_key = state.borrow().dir_stack.last().map(|(k, _)| *k).unwrap_or(0);
+                    if let Some(fs) = state.borrow_mut().fs.as_mut() {
+                        match fs.write_file(dir_key, &name, &data) {
+                            Ok(_) => {}
+                            Err(e) => {
+                                dialogs::show_error(&widgets.window, &e.to_string());
+                                return;
+                            }
+                        }
+                    }
+                    let status = format!("Imported {name}");
+                    state.borrow_mut().set_status(status);
+                    state.borrow_mut().refresh_dir();
+                    if let Some(err) = state.borrow_mut().take_error() {
+                        dialogs::show_error(&widgets.window, &err);
+                    }
+                    refresh_ui(&state.borrow(), &widgets);
+                }
+            }
+            Err(e) if !is_dismissed(&e) => {
+                dialogs::show_error(&widgets.window, &e.to_string());
+            }
+            _ => {}
+        }
+    }));
+}
+
+pub fn action_export_file(state: StateHandle, widgets: AppWidgets) {
+    let (entry_name, entry_key, is_dir) = {
+        let s = state.borrow();
+        let Some(sel) = s.selected_entry else { return };
+        let Some(entry) = s.dir_entries.get(sel) else { return };
+        (entry.name.clone(), entry.key, entry.is_dir)
+    };
+
+    if is_dir {
+        dialogs::show_error(
+            &widgets.window,
+            "Cannot export a directory directly \u{2014} navigate into it first.",
+        );
+        return;
     }
 
-    pub fn action_open_physical(&mut self, drive: &DriveInfo, writable: bool) {
-        match PhysicalDisk::open(drive, writable) {
-            Ok(d) => {
-                let mut disk: Box<dyn DiskAccess> = Box::new(d);
-                self.load_from_disk(disk);
-            }
-            Err(e) => self.set_error(e),
-        }
-    }
+    let dialog = gtk4::FileDialog::builder()
+        .title("Export file")
+        .initial_name(&entry_name)
+        .build();
 
-    fn load_image(&mut self, path: &std::path::Path, writable: bool) {
+    glib::spawn_future_local(clone!(@strong state, @strong widgets => async move {
+        match dialog.save_future(Some(&widgets.window)).await {
+            Ok(dest_file) => {
+                if let Some(dest) = dest_file.path() {
+                    let data = match state.borrow_mut().fs.as_mut() {
+                        Some(fs) => match fs.read_file(entry_key) {
+                            Ok(d) => d,
+                            Err(e) => {
+                                dialogs::show_error(&widgets.window, &e.to_string());
+                                return;
+                            }
+                        },
+                        None => return,
+                    };
+                    match std::fs::write(&dest, &data) {
+                        Ok(_) => {
+                            let status = format!(
+                                "Exported {} ({} bytes)",
+                                entry_name,
+                                data.len()
+                            );
+                            state.borrow_mut().set_status(status);
+                            refresh_ui(&state.borrow(), &widgets);
+                        }
+                        Err(e) => dialogs::show_error(&widgets.window, &e.to_string()),
+                    }
+                }
+            }
+            Err(e) if !is_dismissed(&e) => {
+                dialogs::show_error(&widgets.window, &e.to_string());
+            }
+            _ => {}
+        }
+    }));
+}
+
+// ── Pure state mutations (no GUI dependencies) ────────────────────────────────
+
+impl AppState {
+    pub fn load_image(&mut self, path: &std::path::Path, writable: bool) {
         match ImageDisk::open(path, writable) {
-            Ok(img) => {
-                let disk: Box<dyn DiskAccess> = Box::new(img);
-                self.load_from_disk(disk);
+            Ok(img) => self.load_from_disk(Box::new(img)),
+            Err(_) if writable => {
+                self.set_status("Failed to open read-write, retrying read-only\u{2026}");
+                self.load_image(path, false);
             }
-            Err(e) => {
-                // Retry read-only
-                if writable {
-                    self.set_status("Failed to open read-write, retrying read-only...");
-                    self.load_image(path, false);
-                } else {
-                    self.set_error(e);
-                }
-            }
+            Err(e) => self.set_error(e),
         }
     }
 
@@ -76,7 +311,7 @@ impl AmiPartEd {
             Ok(rdb) => {
                 let label = disk.label().to_string();
                 self.set_status(format!(
-                    "Loaded {label} — {} partition(s)",
+                    "Loaded {label} \u{2014} {} partition(s)",
                     rdb.partitions.len()
                 ));
                 self.disk = Some(disk);
@@ -87,6 +322,13 @@ impl AmiPartEd {
                 self.dir_entries.clear();
             }
             Err(e) => self.set_error(format!("RDB error: {e}")),
+        }
+    }
+
+    pub fn action_open_physical(&mut self, drive: &DriveInfo, writable: bool) {
+        match PhysicalDisk::open(drive, writable) {
+            Ok(d) => self.load_from_disk(Box::new(d)),
+            Err(e) => self.set_error(e),
         }
     }
 
@@ -103,25 +345,19 @@ impl AmiPartEd {
             (start, end - start + 1, part.dos_type)
         };
 
-        // We need to give ownership of the disk to the filesystem.
-        // Use a PartitionDisk wrapper to keep parent disk alive.
         let disk_ref = match self.disk.take() {
             Some(d) => d,
             None => return,
         };
 
         let is_ffs = matches!(dos_type >> 8, 0x444F53) && (dos_type & 0xFF) % 2 == 1;
-        // 0x504653 = "PFS", 0x504453 = "PDS" — both are PFS3 on-disk format
         let is_pfs3 = matches!(dos_type >> 8, 0x504653 | 0x504453) && (dos_type & 0xFF) == 3;
         let is_ofs_ffs = (dos_type >> 8) == 0x444F53;
         let is_intl = is_ofs_ffs && matches!(dos_type & 0xFF, 2 | 3);
 
-        let fs_result: anyhow::Result<Box<dyn FileSystem>>;
-        let disk_back: Box<dyn DiskAccess>;
-
         if is_pfs3 {
             let wrapper = PartitionSlice::new(disk_ref, part_start, part_sectors);
-            let (fs_disk, returned_disk): (Box<dyn DiskAccess>, Box<dyn DiskAccess>) = wrapper.split();
+            let (fs_disk, returned_disk) = wrapper.split();
             match Pfs3Fs::open(fs_disk, 0, part_sectors) {
                 Ok(fs) => {
                     self.fs = Some(Box::new(fs));
@@ -159,74 +395,17 @@ impl AmiPartEd {
 
         let root_key = self.fs.as_ref().map(|f| f.root_key()).unwrap_or(0);
         self.dir_stack = vec![(root_key, "/".to_string())];
+        self.active_partition = Some(idx);
         self.refresh_dir();
-        let name = self.rdb.as_ref().map(|r| r.partitions[idx].drive_name.clone()).unwrap_or_default();
+        let name = self
+            .rdb
+            .as_ref()
+            .map(|r| r.partitions[idx].drive_name.clone())
+            .unwrap_or_default();
         self.set_status(format!("Mounted {name}"));
     }
 
-    pub fn action_import_file(&mut self) {
-        let path = FileDialog::new().pick_file();
-        let Some(path) = path else { return };
-
-        let data = match std::fs::read(&path) {
-            Ok(d) => d,
-            Err(e) => { self.set_error(e); return; }
-        };
-
-        let name = path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file")
-            .to_string();
-
-        let dir_key = self.dir_stack.last().map(|(k, _)| *k).unwrap_or(0);
-        if let Some(fs) = self.fs.as_mut() {
-            match fs.write_file(dir_key, &name, &data) {
-                Ok(_) => {
-                    self.set_status(format!("Imported {name}"));
-                    self.refresh_dir();
-                }
-                Err(e) => self.set_error(e),
-            }
-        }
-    }
-
-    pub fn action_export_file(&mut self) {
-        let Some(sel) = self.selected_entry else { return };
-        let entry = self.dir_entries.get(sel).cloned();
-        let Some(entry) = entry else { return };
-        if entry.is_dir {
-            self.set_error("Cannot export a directory directly — navigate into it first");
-            return;
-        }
-
-        let dest = FileDialog::new()
-            .set_file_name(&entry.name)
-            .save_file();
-        let Some(dest) = dest else { return };
-
-        if let Some(fs) = self.fs.as_mut() {
-            match fs.read_file(entry.key) {
-                Ok(data) => {
-                    match std::fs::write(&dest, &data) {
-                        Ok(_) => self.set_status(format!("Exported {} ({} bytes)", entry.name, data.len())),
-                        Err(e) => self.set_error(e),
-                    }
-                }
-                Err(e) => self.set_error(e),
-            }
-        }
-    }
-
-    pub fn action_new_directory(&mut self) {
-        // Simple input via a one-shot dialog — use rfd ask
-        // For now, prompt via a text field we already have in app state.
-        // We'll reuse new_part_name as a scratch buffer.
-        let name = rfd::MessageDialog::new()
-            .set_title("New Directory")
-            .set_description("Enter directory name:")
-            .show();
-        // rfd doesn't have text input; we use a simple approach
-        let name = "NewDir"; // placeholder; real name comes from the dialog
+    pub fn action_new_directory(&mut self, name: &str) {
         let dir_key = self.dir_stack.last().map(|(k, _)| *k).unwrap_or(0);
         if let Some(fs) = self.fs.as_mut() {
             match fs.create_dir(dir_key, name) {
@@ -258,11 +437,17 @@ impl AmiPartEd {
     pub fn action_create_partition(&mut self) {
         let low_cyl: u32 = match self.new_part_low_cyl.parse() {
             Ok(v) => v,
-            Err(_) => { self.set_error("Invalid low cylinder"); return; }
+            Err(_) => {
+                self.set_error("Invalid low cylinder");
+                return;
+            }
         };
         let high_cyl: u32 = match self.new_part_high_cyl.parse() {
             Ok(v) => v,
-            Err(_) => { self.set_error("Invalid high cylinder"); return; }
+            Err(_) => {
+                self.set_error("Invalid high cylinder");
+                return;
+            }
         };
         let boot_pri: i32 = self.new_part_boot_pri.parse().unwrap_or(0);
         let dos_type = parse_dos_type(&self.new_part_dos_type);
@@ -278,7 +463,6 @@ impl AmiPartEd {
 
     pub fn action_delete_partition(&mut self) {
         let Some(idx) = self.active_partition else { return };
-        // Unmount fs first
         self.fs = None;
         self.dir_stack.clear();
         self.dir_entries.clear();
@@ -292,12 +476,17 @@ impl AmiPartEd {
     pub fn action_resize_partition(&mut self) {
         let new_high: u32 = match self.resize_high_cyl.parse() {
             Ok(v) => v,
-            Err(_) => { self.set_error("Invalid cylinder number"); return; }
+            Err(_) => {
+                self.set_error("Invalid cylinder number");
+                return;
+            }
         };
         let Some(idx) = self.active_partition else { return };
         if let Some(rdb) = self.rdb.as_mut() {
             match rdb.resize_partition(idx, new_high) {
-                Ok(_) => self.set_status(format!("Resized partition to cyl {new_high} (save RDB to commit)")),
+                Ok(_) => self.set_status(format!(
+                    "Resized partition to cyl {new_high} (save RDB to commit)"
+                )),
                 Err(e) => self.set_error(e),
             }
         }
@@ -306,7 +495,10 @@ impl AmiPartEd {
     pub fn action_save_rdb(&mut self) {
         let disk = match self.disk.as_mut() {
             Some(d) => d,
-            None => { self.set_error("No disk loaded"); return; }
+            None => {
+                self.set_error("No disk loaded");
+                return;
+            }
         };
         if let Some(rdb) = &self.rdb {
             match rdb.write(disk.as_mut()) {
@@ -319,20 +511,22 @@ impl AmiPartEd {
 
 fn parse_dos_type(s: &str) -> u32 {
     match s {
-        "OFS"      => 0x444F5300,
-        "FFS"      => 0x444F5301,
+        "OFS" => 0x444F5300,
+        "FFS" => 0x444F5301,
         "OFS-INTL" => 0x444F5302,
         "FFS-INTL" => 0x444F5303,
-        "OFS-DC"   => 0x444F5304,
-        "FFS-DC"   => 0x444F5305,
-        "PFS3"     => 0x50465303,
-        _          => 0x444F5301, // default FFS
+        "OFS-DC" => 0x444F5304,
+        "FFS-DC" => 0x444F5305,
+        "PFS3" => 0x50465303,
+        _ => 0x444F5301,
     }
 }
 
-// ── PartitionSlice ────────────────────────────────────────────────────────────
-// Wraps a full disk and presents only a partition's sector range to the filesystem.
-// We use Arc<Mutex<>> so both the filesystem and the caller can hold a reference.
+fn is_dismissed(e: &glib::Error) -> bool {
+    e.matches(gtk4::DialogError::Dismissed)
+}
+
+// ── PartitionSlice — wraps a full disk, exposes only the partition range ───────
 
 use std::sync::{Arc, Mutex};
 
