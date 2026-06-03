@@ -111,7 +111,8 @@ impl AmiPartEd {
         };
 
         let is_ffs = matches!(dos_type >> 8, 0x444F53) && (dos_type & 0xFF) % 2 == 1;
-        let is_pfs3 = (dos_type >> 8) == 0x504653 && (dos_type & 0xFF) == 3;
+        // 0x504653 = "PFS", 0x504453 = "PDS" — both are PFS3 on-disk format
+        let is_pfs3 = matches!(dos_type >> 8, 0x504653 | 0x504453) && (dos_type & 0xFF) == 3;
         let is_ofs_ffs = (dos_type >> 8) == 0x444F53;
         let is_intl = is_ofs_ffs && matches!(dos_type & 0xFF, 2 | 3);
 

@@ -376,6 +376,7 @@ pub fn dos_type_name(dos_type: u32) -> String {
         (0x444F53, 6) => "OFS-LNFS".to_string(),
         (0x444F53, 7) => "FFS-LNFS".to_string(),
         (0x504653, 3) => "PFS3".to_string(),
+        (0x504453, 3) => "PDS\\3 (PFS3)".to_string(),
         (0x534F4653, _) => format!("SFS v{ver}"),
         _ => format!("{prefix}\\x{ver:02x}"),
     }
